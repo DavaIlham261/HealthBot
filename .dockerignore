@@ -1,0 +1,13 @@
+__pycache__
+**/__pycache__
+*.pyc
+
+.git
+
+.venv
+venv
+.env
+
+logs/*
+src/db_sync/*
+src/database/*

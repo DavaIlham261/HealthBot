@@ -1,0 +1,37 @@
+# Tahap awal: hanya Postgres + pgvector.
+# Backend, frontend, dan cloudflared ditambahkan di langkah berikutnya.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: healthbot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-healthbot}
+      POSTGRES_USER: ${POSTGRES_USER:-healthbot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?isi POSTGRES_PASSWORD di file .env}
+    # Disetel untuk mesin 8 GB yang berbagi dengan service lain.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=768MB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - max_connections=30
+    volumes:
+      # Bind mount absolut di disk ext4 (named volume bermasalah di NTFS).
+      - ${POSTGRES_DATA_DIR:?isi POSTGRES_DATA_DIR di file .env}:/var/lib/postgresql/data
+    # Hanya loopback: port yang dipublish Docker melewati firewalld,
+    # jadi jangan dibuka ke LAN.
+    ports:
+      - "127.0.0.1:5432:5432"
+    shm_size: 2gb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
