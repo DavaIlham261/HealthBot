@@ -1,4 +1,4 @@
-# postgres + backend (+ cloudflared, opsional). Frontend ditambahkan setelah dibangun.
+# postgres + backend + frontend (+ cloudflared, opsional).
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -74,11 +74,25 @@ services:
     mem_limit: 3g
     stop_grace_period: 30s
 
+  # Frontend: nginx yang melayani halaman web dan meneruskan /api ke backend.
+  # Inilah yang diarahkan oleh Cloudflare Tunnel (http://localhost:8080 di tunnel milik host,
+  # atau http://frontend:80 bila memakai container cloudflared di bawah).
+  frontend:
+    build: ./frontend
+    image: healthbot-frontend:local
+    container_name: healthbot-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:8080:80"
+    mem_limit: 128m
+
   # Cloudflare Tunnel. Aktif hanya dengan profil "tunnel":
   #   docker compose --profile tunnel up -d
   # Setup (sekali): Cloudflare Zero Trust -> Networks -> Tunnels -> Create tunnel -> Cloudflared,
   # salin token ke .env.tunnel (lihat .env.tunnel.example), lalu tambahkan Public hostname
-  # dengan service `http://backend:8000`.
+  # dengan service `http://frontend:80`.
   cloudflared:
     image: cloudflare/cloudflared:latest  # sebaiknya di-pin ke versi tertentu setelah berjalan
     container_name: healthbot-cloudflared
@@ -91,7 +105,7 @@ services:
       - path: .env.tunnel
         required: false
     depends_on:
-      - backend
+      - frontend
     profiles: ["tunnel"]
 
 volumes:
