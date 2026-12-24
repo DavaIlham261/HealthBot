@@ -9,10 +9,13 @@ menjadi backend FastAPI + PostgreSQL/pgvector. Frontend React menyusul.
 |---|---|
 | Kerangka repo, konfigurasi, logging terstruktur | selesai |
 | Model DB + migrasi Alembic (Postgres 16 + pgvector) | selesai, sudah diuji |
-| Layer `llm/` (Gemini + OpenRouter, fallback, streaming) | selesai, 43 test lolos |
-| `rag/` (retriever, query rewriter, pipeline) | berikutnya |
-| API chat + sesi berpemilik + rate limit | berikutnya |
-| Impor 202 ribu chunk Chroma -> pgvector | berikutnya |
+| Layer `llm/` (Gemini, OpenRouter, Groq; fallback, streaming) | selesai, teruji |
+| `rag/` (embedder, retriever pgvector, rewriter, pipeline, dedup) | selesai, teruji (embedder asli belum) |
+| Impor Chroma -> pgvector + indeks HNSW (migrasi 0003) | selesai, teruji dengan 5 ribu vektor sintetis |
+| API chat pengunjung anonim (cookie, sesi, kuota harian, rate limit, SSE) | selesai, teruji (LLM dan embedder asli belum di sandbox) |
+| Pencarian hibrida: vektor + kata kunci (migrasi 0005, RRF) | selesai, teruji sintetis; belum diukur pada data asli |
+| Dockerfile backend + Compose (postgres, backend, cloudflared opsional) | ditulis; Compose divalidasi `docker compose config`; BUILD belum teruji (tak ada daemon Docker di sandbox) |
+| Frontend React, mode pemilik (Cloudflare Access), pengaturan dari UI | berikutnya |
 | Frontend React | setelah API |
 
 ## Menjalankan (dev)
@@ -31,16 +34,163 @@ uvicorn app.main:app --reload
 
 Cek: `curl localhost:8000/health` (proses hidup) dan `/health/ready` (database terjangkau).
 
+## API (pengunjung anonim)
+
+Semua di bawah `/api`. Identitas pengunjung = cookie `hb_visitor` (UUID acak, HttpOnly,
+SameSite=Lax), dibuat otomatis saat pesan pertama. Di produksi set `COOKIE_SECURE=true`.
+
+| Endpoint | Fungsi |
+|---|---|
+| `POST /api/chat` | `{"session_id": null atau uuid, "message": "..."}` -> jawaban lengkap (JSON) |
+| `POST /api/chat/stream` | sama, tetapi SSE: event `session`, `delta` (berulang), `done` atau `error` |
+| `GET /api/sessions`, `GET /api/sessions/{id}/messages` | riwayat milik pengunjung ini |
+| `DELETE /api/sessions/{id}`, `DELETE /api/me` | hapus satu percakapan / semua data pengunjung |
+| `GET /api/limits` | sisa jatah pesan hari ini |
+
+Error berbentuk `{"error": {"code": "...", "message": "..."}}` (kode: `rate_limited`,
+`quota_exceeded`, `demo_capacity`, `session_not_found`, `llm_unavailable`, ...); 429 membawa
+`Retry-After`. Penolakan (kuota, rate limit, sesi bukan milikmu) selalu HTTP 4xx SEBELUM stream
+dibuka. Kegagalan LLM di tengah stream datang sebagai event `error`.
+
+Perilaku penting:
+- Kuota harian per pengunjung dan global (melindungi kuota gratis LLM) dihitung atomik di
+  Postgres; reset tengah malam `QUOTA_TIMEZONE`. Jatah dikembalikan bila penyedia LLM gagal.
+- Rate limit per menit per pengunjung dan pembuatan pengunjung baru per IP ada di memori
+  proses: jalankan uvicorn dengan SATU worker.
+- Bila model embedding gagal dimuat saat start, API tetap hidup (`/health`), endpoint chat
+  membalas 503 `service_unavailable`.
+- Streaming: log `http.request` hanya mengukur sampai header terkirim; durasi tiap tahap
+  RAG ada di log `rag.answered` dan tabel `llm_traces`.
+- Tanpa CORS: frontend harus satu origin (atau lewat proxy dev Vite).
+- Di balik Cloudflare Tunnel set `TRUST_PROXY_HEADERS=true` agar IP klien dibaca dari
+  `CF-Connecting-IP`. Jangan aktifkan bila port API terbuka langsung.
+
+## Pencarian hibrida
+
+Pencarian vektor saja gagal pada kata yang diabaikan embedding: untuk "apa penyebab demam
+berdarah?" artikel yang tepat ada di peringkat eksak ~50 (diukur dengan
+`scripts/debug_retrieval.py` pada data asli), dan singkatan "DBD" di peringkat 300-500.
+Retriever sekarang menggabungkan dua daftar dengan Reciprocal Rank Fusion:
+vektor (pgvector) dan kata kunci (full-text Postgres atas slug URL bobot A, judul bagian B,
+isi C; konfigurasi `simple`). Kata kunci dicari semua-cocok (AND) dulu, lalu sebagian (OR).
+Tidak perlu embed ulang.
+
+```bash
+cd backend
+alembic upgrade head      # 0005: menulis ULANG tabel (~1 GB) + indeks GIN; beberapa menit di HDD,
+                          # butuh ruang disk kosong seukuran tabel; hentikan backend dulu
+python ../scripts/debug_retrieval.py "apa penyebab demam berdarah?" --url-contains demam-berdarah
+```
+
+Skrip terakhir membandingkan top-7 "vektor saja" vs "hibrida" beserta waktunya. Matikan
+dengan `HYBRID_SEARCH=false` bila perlu. Log `retrieval.done` mencatat `embed_ms` dan `search_ms`.
+Bobot gabungan (RRF sama rata) dan daftar stopword (`app/rag/lexical.py`) belum disetel;
+setel dengan golden set, bukan dengan satu contoh.
+
+## Penghitungan token (streaming)
+
+Provider diminta mengirim pemakaian token di akhir stream (`stream_options.include_usage`),
+dibaca dari `usage` standar atau `x_groq.usage` (Groq), lalu masuk ke log `llm.completed`,
+`rag.answered`, dan tabel `llm_traces`. Bila suatu provider menolak opsi itu (HTTP 400), request
+diulang sekali tanpa opsi dan diingat selama proses hidup (log `llm.stream_usage_disabled`);
+tokennya kosong tetapi jawaban tetap sampai. Jadi menambah/mengganti model tidak perlu
+konfigurasi tambahan. `stream_usage=False` pada `ModelSpec` bisa mematikannya secara permanen.
+
+## Menjalankan semuanya dengan Docker
+
+```bash
+cp .env.example .env            # isi password, API key; JANGAN commit
+docker compose up -d postgres   # data tetap di POSTGRES_DATA_DIR (ext4)
+docker compose build backend    # pertama kali lama: PyTorch CPU + sentence-transformers
+
+# Migrasi dari dalam container (DATABASE_URL otomatis menunjuk ke service `postgres`):
+docker compose run --rm backend alembic upgrade head
+
+docker compose up -d backend
+docker compose logs -f backend  # tunggu `chat.ready` (start pertama mengunduh model ~1 GB
+                                # ke volume hf_cache; start berikutnya cepat)
+curl localhost:8000/health/ready
+```
+
+Hentikan dulu `uvicorn` yang kamu jalankan manual dari venv (port 8000 yang sama).
+`DATABASE_URL` di `.env` (localhost) tetap dipakai untuk alembic/skrip yang dijalankan dari
+host; container backend menimpanya dengan alamat `postgres:5432`. Port backend hanya dibuka di
+loopback (127.0.0.1), jadi tidak terjangkau dari LAN. Batas memori backend 3 GB.
+
+Jika log backend memuat `Temporary failure in name resolution` (model gagal diunduh,
+`chat.init_failed`): periksa `docker compose exec backend cat /etc/resolv.conf`. Tulisan
+`NO EXTERNAL NAMESERVERS DEFINED` berarti Docker tidak punya DNS upstream (resolv.conf host
+hanya loopback, mis. Pi-hole di host); service backend sudah memakai `dns: 1.1.1.1, 8.8.8.8`.
+Bila akses keluar dari container tetap gagal, periksa firewalld (bridge Compose perlu zona yang
+boleh meneruskan lalu lintas). Setelah `chat.ready` muncul, set `HF_HUB_OFFLINE=1` di `.env`.
+
+### Akses publik lewat Cloudflare Tunnel
+
+1. Cloudflare Zero Trust -> Networks -> Tunnels -> Create a tunnel -> Cloudflared. Salin token.
+2. `cp .env.tunnel.example .env.tunnel` dan isi `TUNNEL_TOKEN` (berkas terpisah agar token tidak
+   terbaca container backend).
+3. Di dashboard tunnel tambahkan Public hostname (mis. `healthbot.domainmu.com`) dengan service
+   `HTTP` ke `backend:8000`.
+4. Di `.env`: `APP_ENV=prod` (mematikan /docs), `LOG_JSON=true`, `COOKIE_SECURE=true`,
+   `TRUST_PROXY_HEADERS=true` (aman karena backend hanya terjangkau lewat cloudflared).
+   Pertimbangkan `GLOBAL_DAILY_LIMIT` yang konservatif: endpoint chat terbuka untuk siapa pun.
+5. `docker compose up -d backend` (muat env baru), lalu `docker compose --profile tunnel up -d`.
+
+Mode pemilik (Cloudflare Access, login email) belum dibangun: sampai itu ada, hanya jalur
+pengunjung anonim yang terbuka, dengan kuota dan rate limit.
+
+## Memindahkan data Chroma lama (sekali jalan)
+
+Urutannya penting: indeks vektor dibangun SETELAH data masuk (jauh lebih cepat).
+
+```bash
+cd backend
+pip install -e ".[kb,embed]"            # chromadb + sentence-transformers (dibutuhkan Chroma untuk membuka koleksi lama)
+alembic upgrade 0002                    # tabel ada, indeks vektor belum ada
+python ../scripts/import_chroma.py --chroma-path /path/ke/chroma_db
+alembic upgrade head                    # membangun indeks HNSW (menit; ~1 GB RAM sementara)
+python ../scripts/measure_recall.py --queries 100 --ef 40 100 200   # pilih ef_search
+```
+
+Jika impor berhenti dengan `value too long for type character varying(200)`, kolom `legacy_id`
+masih versi lama. Perbaiki sekali (aman pada tabel yang sudah terisi, tanpa menulis ulang data),
+lalu jalankan ulang perintah impor yang sama:
+
+```sql
+ALTER TABLE kb_chunks ALTER COLUMN legacy_id TYPE text;
+```
+
+Jika `alembic upgrade head` gagal dengan `could not resize shared memory segment ... No space left
+on device`, itu BUKAN disk penuh: `/dev/shm` container terlalu kecil untuk build indeks (butuh
+>= 1 GB). Pastikan `shm_size: 2gb` di `docker-compose.yml`, jalankan `docker compose up -d postgres`
+(container dibuat ulang, data aman di bind mount), cek `docker compose exec postgres df -h /dev/shm`,
+lalu ulangi `alembic upgrade head`. Migrasi yang gagal dibatalkan utuh, jadi aman diulang.
+
+Hasil ukur pada data asli (195 ribu baris, indeks 760 MB, data di HDD): recall@10 0,94 pada
+`ef_search=200`, latensi hangat p50 ~4 ms. Query pertama saat cache dingin bisa beberapa detik,
+karena itu Compose memuat `pg_prewarm` (autoprewarm). Setelah mengubah Compose:
+`docker compose up -d postgres`. Selalu matikan dengan `docker compose stop`, bukan kill.
+
+Impor bisa diulang atau dilanjutkan kalau terputus (baris yang sudah ada dilewati). Vektor
+disalin apa adanya, tanpa embed ulang. Hentikan aplikasi lama yang berat dulu saat membangun
+indeks. Chroma lama memakai metrik L2 secara bawaan sedangkan pgvector di sini memakai
+kosinus, jadi bandingkan hasil retrieval dengan golden set.
+
 ## Test dan lint
 
 ```bash
 cd backend
-pytest -q
-ruff check . && ruff format --check .
+pytest -q                               # test database dilewati tanpa TEST_DATABASE_URL
+ruff check . ../scripts && ruff format --check . ../scripts
 ```
 
 Test layer LLM memakai server HTTP palsu lokal dan SDK `openai` asli, jadi tidak
-butuh jaringan atau API key. Test API tidak butuh Postgres.
+butuh jaringan atau API key. Test retriever dan importer butuh Postgres + pgvector:
+
+```bash
+# database KHUSUS test, nama harus berakhiran _test (isinya di-drop/dibuat ulang!)
+TEST_DATABASE_URL=postgresql+psycopg://healthbot:pw@localhost:5432/healthbot_test pytest -q
+```
 
 ## Keputusan desain
 
@@ -59,4 +209,4 @@ butuh jaringan atau API key. Test API tidak butuh Postgres.
 ## Data Chroma lama
 
 Folder Chroma di-ignore git. Lihat `data/chroma_manifest.md` untuk mencatat isinya.
-Indeks vektor (HNSW) sengaja belum dibuat di migrasi: bangun setelah impor selesai.
+Indeks vektor (HNSW) dibuat di migrasi 0003, sengaja terpisah dari tabelnya: jalankan setelah impor.

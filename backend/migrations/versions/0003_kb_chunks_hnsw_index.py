@@ -4,6 +4,13 @@ Jalankan SETELAH data diimpor (lihat scripts/import_chroma.py). Pada ~200 ribu v
 berdimensi 768 pembangunan indeks memakan beberapa menit sampai belasan menit dan
 sekitar 1 GB memori kerja; hentikan aplikasi lama yang berat dulu.
 
+PRASYARAT: shared memory Postgres harus >= 1 GB. Di Docker itu `shm_size` (lihat
+docker-compose.yml); bawaan Docker hanya 64 MB. Jika kurang, build gagal dengan
+"could not resize shared memory segment ... No space left on device" (menyesatkan: bukan
+disk penuh). Alternatif tanpa mengubah container:
+    ALTER DATABASE healthbot SET max_parallel_maintenance_workers = 0;
+(lebih lambat), lalu RESET setelah selesai.
+
 Revision ID: 0003
 Revises: 0002
 Create Date: 2026-12-20

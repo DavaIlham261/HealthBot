@@ -14,19 +14,39 @@ from datetime import datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import BigInteger, DateTime, Index, Integer, String, Text, func, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import (
+    BigInteger,
+    Computed,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 
 EMBEDDING_DIM = 768
 
+# Dihasilkan otomatis oleh Postgres (migrasi 0005). Bobot: A = slug URL, B = judul bagian,
+# C = isi. Harus identik dengan ekspresi di migrasi.
+SEARCH_TSV_EXPR = (
+    "setweight(to_tsvector('simple', replace(regexp_replace(source_url, "
+    "'^https?://[^/]+/', ''), '-', ' ')), 'A') || "
+    "setweight(to_tsvector('simple', coalesce(section_title, '')), 'B') || "
+    "setweight(to_tsvector('simple', content), 'C')"
+)
+
 
 class KBChunk(Base):
     __tablename__ = "kb_chunks"
     __table_args__ = (
         Index("ix_kb_chunks_source_url", "source_url"),
+        Index("ix_kb_chunks_search_tsv", "search_tsv", postgresql_using="gin"),
         # Dibuat di migrasi 0003 (SETELAH impor data). Kosinus: cocok dengan
         # retriever yang memakai cosine_distance.
         Index(
@@ -54,4 +74,7 @@ class KBChunk(Base):
     embedding_model: Mapped[str] = mapped_column(String(100), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    search_tsv: Mapped[Any] = mapped_column(
+        TSVECTOR, Computed(SEARCH_TSV_EXPR, persisted=True), deferred=True
     )

@@ -1,21 +1,55 @@
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+from app.api.chat import router as chat_router
+from app.chat.errors import ChatError
+from app.container import init_chat
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.core.ratelimit import SlidingWindowLimiter
 from app.db.session import get_engine
 
 settings = get_settings()
 configure_logging(settings.log_level, settings.log_json)
 log = structlog.get_logger()
 
-app = FastAPI(title="HealthBot API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_chat(app, settings)
+    yield
+
+
+# Di produksi dokumentasi interaktif tidak perlu terbuka untuk publik.
+_docs = None if settings.app_env == "prod" else "/docs"
+app = FastAPI(
+    title="HealthBot API",
+    version="0.1.0",
+    lifespan=lifespan,
+    docs_url=_docs,
+    redoc_url=None,
+    openapi_url=None if settings.app_env == "prod" else "/openapi.json",
+)
+app.state.visitor_create_limiter = SlidingWindowLimiter(settings.new_visitors_per_hour_per_ip, 3600)
+app.include_router(chat_router)
+
+
+@app.exception_handler(ChatError)
+async def chat_error_handler(request: Request, exc: ChatError) -> JSONResponse:
+    headers = {"Retry-After": str(exc.retry_after_s)} if exc.retry_after_s else None
+    return JSONResponse(
+        {"error": {"code": exc.code, "message": exc.message}},
+        status_code=exc.status,
+        headers=headers,
+    )
+
 
 # Hanya terima request id dari luar kalau bentuknya aman (cegah log injection).
 _SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")

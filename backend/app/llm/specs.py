@@ -24,6 +24,10 @@ class ModelSpec(BaseModel):
     enabled: bool = True
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, ge=1, le=8192)
+    # Minta penghitungan token pada streaming (stream_options.include_usage). Bila provider
+    # menolak opsi itu (HTTP 400), provider otomatis mencoba ulang tanpa opsi dan mengingatnya;
+    # jadi biasanya tidak perlu diubah saat menambah/mengganti model.
+    stream_usage: bool = True
 
 
 # Model gratis di OpenRouter sering berganti nama atau hilang. Cek daftar terbaru

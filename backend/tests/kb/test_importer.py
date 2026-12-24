@@ -120,3 +120,46 @@ def test_deteksi_metrik_jarak(tmp_path):
     default = client.create_collection("def", embedding_function=None)
     assert detect_distance_space(cosine) == "cosine"
     assert detect_distance_space(default) in (None, "l2")
+
+
+def test_legacy_id_sangat_panjang_tidak_membuat_impor_gagal(tmp_path, session_factory):
+    """Regresi: legacy_id dulu varchar(200); ID dari judul artikel panjang bisa melebihinya."""
+    long_id = "obat_" + "judul_artikel_yang_sangat_panjang_" * 12 + "bagian_1"
+    assert len(long_id) > 300
+    col = chromadb.PersistentClient(path=str(tmp_path / "c5")).create_collection(
+        "koleksi-id-panjang", embedding_function=None
+    )
+    col.add(
+        ids=["pendek", long_id],
+        documents=["isi satu", "isi dua"],
+        metadatas=[{"source_url": "https://u/1"}, {"source_url": "https://u/2"}],
+        embeddings=[vec(1), vec(2)],
+    )
+    stats = import_from_chroma(col, session_factory, embedding_model="m")
+    assert (stats.read, stats.inserted) == (2, 2)
+    with session_factory() as s:
+        stored = s.scalars(
+            select(KBChunk.legacy_id).where(KBChunk.source_url == "https://u/2")
+        ).one()
+    assert stored == long_id  # tersimpan utuh, tidak dipotong
+
+
+def test_karakter_nul_dibuang_agar_tidak_ditolak_postgres(tmp_path, session_factory):
+    col = chromadb.PersistentClient(path=str(tmp_path / "c6")).create_collection(
+        "koleksi-nul", embedding_function=None
+    )
+    col.add(
+        ids=["a"],
+        documents=["isi\x00dengan nul"],
+        metadatas=[
+            {"source_url": "https://u/1", "section_title": "Ju\x00dul", "catatan": "x\x00y"}
+        ],
+        embeddings=[vec(1)],
+    )
+    stats = import_from_chroma(col, session_factory, embedding_model="m")
+    assert stats.inserted == 1
+    with session_factory() as s:
+        row = s.scalars(select(KBChunk)).one()
+    assert row.content == "isidengan nul"
+    assert row.section_title == "Judul"
+    assert row.extra_metadata == {"catatan": "xy"}

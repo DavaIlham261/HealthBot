@@ -4,6 +4,7 @@ from typing import Any, Protocol
 
 import httpx
 import openai
+import structlog
 from openai import AsyncOpenAI
 
 from app.llm.errors import (
@@ -16,6 +17,8 @@ from app.llm.errors import (
 )
 from app.llm.specs import ModelSpec
 from app.llm.types import Completion, Delta, Done, Message, StreamItem
+
+log = structlog.get_logger()
 
 
 class LLMProvider(Protocol):
@@ -93,6 +96,23 @@ def map_openai_error(exc: Exception, model_id: str) -> Exception:
     return exc
 
 
+def _usage_from_chunk(chunk: Any) -> tuple[int | None, int | None] | None:
+    """Token dari chunk stream, atau None bila chunk ini tidak membawa data pemakaian.
+
+    Bentuk standar OpenAI/OpenRouter/Gemini: `chunk.usage`. Groq juga (atau hanya)
+    menyertakannya di `x_groq.usage`, yang oleh SDK tersimpan sebagai field ekstra.
+    """
+    usage: Any = getattr(chunk, "usage", None)
+    if usage is None:
+        extra = getattr(chunk, "model_extra", None) or {}
+        usage = (extra.get("x_groq") or {}).get("usage")
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        return usage.get("prompt_tokens"), usage.get("completion_tokens")
+    return getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
+
+
 class OpenAICompatProvider:
     """Satu model di satu provider yang berbicara dialek OpenAI (Gemini, OpenRouter, ...)."""
 
@@ -100,6 +120,8 @@ class OpenAICompatProvider:
         self.spec = spec
         self.model_id = spec.id
         self._client = client
+        # Bisa dimatikan otomatis saat provider menolak stream_options (lihat _open_stream).
+        self._stream_usage = spec.stream_usage
 
     def _payload(self, messages: Sequence[Message]) -> dict[str, Any]:
         return {
@@ -136,14 +158,39 @@ class OpenAICompatProvider:
             completion_tokens=getattr(usage, "completion_tokens", None),
         )
 
+    async def _open_stream(self, messages: Sequence[Message]) -> Any:
+        """Buka stream. Bila provider menolak stream_options dengan 400, ulangi tanpa itu."""
+        while True:
+            extra: dict[str, Any] = {}
+            if self._stream_usage:
+                extra["stream_options"] = {"include_usage": True}
+            try:
+                return await self._client.chat.completions.create(
+                    **self._payload(messages), stream=True, **extra
+                )
+            except Exception as exc:
+                mapped = map_openai_error(exc, self.model_id)
+                if self._stream_usage and isinstance(mapped, InvalidRequestError):
+                    # Bisa jadi opsi ini yang ditolak; coba sekali lagi tanpa opsi. Bila 400
+                    # itu karena hal lain, percobaan kedua gagal dengan error yang sama.
+                    self._stream_usage = False
+                    log.warning("llm.stream_usage_disabled", model_id=self.model_id)
+                    continue
+                if mapped is exc:
+                    raise
+                raise mapped from exc
+
     async def stream(self, messages: Sequence[Message]) -> AsyncIterator[StreamItem]:
         start = time.perf_counter()
         parts: list[str] = []
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
         try:
-            response = await self._client.chat.completions.create(
-                **self._payload(messages), stream=True
-            )
+            response = await self._open_stream(messages)
             async for chunk in response:
+                usage = _usage_from_chunk(chunk)
+                if usage is not None:
+                    prompt_tokens, completion_tokens = usage
                 if not chunk.choices:
                     continue
                 piece = chunk.choices[0].delta.content
@@ -165,6 +212,8 @@ class OpenAICompatProvider:
                 model_id=self.model_id,
                 provider=self.spec.provider,
                 latency_ms=round((time.perf_counter() - start) * 1000),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
             )
         )
 

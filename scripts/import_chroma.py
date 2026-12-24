@@ -1,6 +1,6 @@
 """Impor snapshot Chroma ke PostgreSQL (kb_chunks).
 
-Jalankan dari folder backend/ dengan venv aktif (butuh `pip install -e ".[kb]"`):
+Jalankan dari folder backend/ dengan venv aktif (butuh `pip install -e ".[kb,embed]"`):
 
     python ../scripts/import_chroma.py --chroma-path /path/ke/chroma_db
 
@@ -10,6 +10,11 @@ Urutan yang benar untuk 200 ribu chunk:
     alembic upgrade head      # baru bangun indeks HNSW (lama, butuh ~1 GB RAM sementara)
 
 Aman diulang: baris yang sudah ada dilewati.
+
+Kenapa butuh extra `embed` (sentence-transformers) padahal tidak ada teks yang di-embed:
+Chroma 1.x menyimpan embedding function di konfigurasi koleksi dan membangunnya ulang saat
+koleksi dibuka. Koleksi lama memakai SentenceTransformer, jadi library dan modelnya harus
+bisa dimuat (model dibaca dari cache Hugging Face lokal bila sudah pernah diunduh).
 """
 
 import argparse
@@ -39,7 +44,15 @@ def main() -> int:
 
     client = chromadb.PersistentClient(path=args.chroma_path)
     # Tanpa embedding_function: kita hanya membaca vektor yang sudah tersimpan.
-    collection = client.get_collection(name=args.collection, embedding_function=None)
+    try:
+        collection = client.get_collection(name=args.collection, embedding_function=None)
+    except Exception as exc:  # noqa: BLE001 - satu titik CLI; tampilkan petunjuk lalu berhenti
+        raise SystemExit(
+            f"Gagal membuka koleksi '{args.collection}': {exc}\n"
+            "Bila pesannya menyebut sentence_transformers/embedding function, pasang dulu:\n"
+            '    pip install -e ".[kb,embed]"\n'
+            "(Chroma membangun ulang embedding function yang tersimpan di koleksi.)"
+        ) from exc
     total = collection.count()
     space = detect_distance_space(collection)
     space_label = space or "tidak terdeteksi"

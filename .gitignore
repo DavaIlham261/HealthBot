@@ -1,7 +1,6 @@
 # Rahasia
 .env
 *.env.local
-/backend/.env
 
 # Data besar / snapshot (tidak boleh masuk git)
 data/chroma_db/
@@ -26,6 +25,7 @@ node_modules/
 .vscode/
 .idea/
 .DS_Store
+.env.tunnel
 
 # Last project
 src/*

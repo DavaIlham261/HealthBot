@@ -2,7 +2,8 @@
 
 Perilaku dipilih lewat nama model di body request:
 ok, stream, limited (429 + Retry-After: 7), auth (401), bad (400), gone (404),
-boom (500), empty (200 tanpa isi), slow (tidur 2 detik), cut (stream putus di tengah).
+boom (500), empty (200 tanpa isi), slow (tidur 2 detik), cut (stream putus di tengah),
+no_stream_options (400 bila ada stream_options), xgroq (usage di x_groq.usage).
 """
 
 import json
@@ -30,6 +31,16 @@ def _completion(content: str) -> dict:
     }
 
 
+# Body request yang diterima server palsu (untuk memeriksa apa yang dikirim provider).
+RECEIVED: list[dict] = []
+
+
+def _usage_chunk(*, x_groq: bool) -> dict:
+    usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+    base = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": []}
+    return {**base, "x_groq": {"usage": usage}} if x_groq else {**base, "usage": usage}
+
+
 def _chunk(content: str | None) -> dict:
     delta = {"content": content} if content is not None else {}
     return {
@@ -55,12 +66,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _sse(self, pieces: list[str], finish: bool) -> None:
+    def _sse(self, pieces: list[str], finish: bool, usage: dict | None = None) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         for p in pieces:
             self.wfile.write(f"data: {json.dumps(_chunk(p))}\n\n".encode())
+            self.wfile.flush()
+        if usage is not None:
+            self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode())
             self.wfile.flush()
         if finish:
             self.wfile.write(b"data: [DONE]\n\n")
@@ -71,6 +85,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         mode = body.get("model", "ok")
         streaming = bool(body.get("stream"))
+        RECEIVED.append(body)
+        wants_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
         if mode == "limited":
             self._json(429, {"error": {"message": "quota"}}, {"Retry-After": "7"})
@@ -92,10 +108,21 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, _completion(""))
         elif mode == "cut":
             self._sse(["Ha", "lo"], finish=False)  # putus tanpa [DONE]
+        elif mode == "no_stream_options" and "stream_options" in body:
+            self._json(400, {"error": {"message": "unknown parameter: stream_options"}})
+        elif streaming and mode == "xgroq":
+            self._sse(["Ha", "lo"], finish=True, usage=_usage_chunk(x_groq=True))
         elif streaming:
-            self._sse(["Ha", "lo ", "dunia"], finish=True)
+            usage = _usage_chunk(x_groq=False) if wants_usage else None
+            self._sse(["Ha", "lo ", "dunia"], finish=True, usage=usage)
         else:
             self._json(200, _completion("Halo dunia"))
+
+
+@pytest.fixture
+def received_bodies():
+    RECEIVED.clear()
+    return RECEIVED
 
 
 @pytest.fixture(scope="session")
