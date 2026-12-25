@@ -6,6 +6,7 @@ from fastapi import Depends, Request, Response
 from sqlalchemy.orm import Session
 
 from app.chat.errors import ChatError
+from app.chat.limits import DemoLimits
 from app.chat.service import ChatService
 from app.chat.visitors import create_visitor, find_visitor, parse_visitor_id
 from app.core.config import Settings, get_settings
@@ -25,6 +26,13 @@ def client_ip(request: Request, settings: Settings) -> str:
         if forwarded:
             return forwarded
     return request.client.host if request.client else "unknown"
+
+
+def get_demo_limits(request: Request, settings: Settings) -> DemoLimits:
+    """Batas demo yang berlaku sekarang (bisa sudah diubah pemilik); bila layanan belum
+    siap, nilai dari environment."""
+    service = getattr(request.app.state, "chat_service", None)
+    return service.limits.get() if service is not None else DemoLimits.from_settings(settings)
 
 
 def get_chat_service(request: Request) -> ChatService:
@@ -66,6 +74,7 @@ def require_visitor(
         return VisitorContext(vid, is_new=False)
 
     limiter: SlidingWindowLimiter = request.app.state.visitor_create_limiter
+    limiter.set_limit(get_demo_limits(request, settings).new_visitors_per_hour_per_ip)
     wait = limiter.check(client_ip(request, settings))
     if wait is not None:
         raise ChatError(

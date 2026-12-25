@@ -6,6 +6,7 @@ import Composer from "./Composer";
 import Message from "./Message";
 
 interface Props {
+  title: string;
   /** Id percakapan yang terbuka (null = percakapan baru). Berubah saat pengguna pindah. */
   sessionKey: string | null;
   messages: ChatMessage[];
@@ -58,7 +59,7 @@ export default function ChatView(props: Props) {
             <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
           </svg>
         </button>
-        <span className="topbar-title">HealthBot</span>
+        <span className="topbar-title">{props.title}</span>
       </header>
 
       <div className="scroller" ref={scroller} onScroll={onScroll}>

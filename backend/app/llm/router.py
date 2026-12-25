@@ -52,18 +52,46 @@ class LLMRouter:
         self._max_cooldown_s = max_cooldown_s
         self._clock = clock
         self._cooldown_until: dict[str, float] = {}
+        self._disabled: set[str] = set()
 
-    # ── status ────────────────────────────────────────────────────────────────
+    # ── status dan pengaturan ─────────────────────────────────────────────────
     def snapshot(self) -> list[dict[str, object]]:
-        """Status tiap model (untuk halaman pemilik di UI)."""
+        """Status tiap model sesuai urutan prioritas (untuk halaman pemilik di UI)."""
         now = self._clock()
-        return [
-            {
-                "model_id": p.model_id,
-                "cooldown_remaining_s": max(0.0, self._cooldown_until.get(p.model_id, 0.0) - now),
-            }
-            for p in self._providers
-        ]
+        rows: list[dict[str, object]] = []
+        for p in self._providers:
+            spec = getattr(p, "spec", None)
+            rows.append(
+                {
+                    "model_id": p.model_id,
+                    "provider": getattr(spec, "provider", None),
+                    "model": getattr(spec, "model", None),
+                    "enabled": p.model_id not in self._disabled,
+                    "cooldown_remaining_s": max(
+                        0.0, self._cooldown_until.get(p.model_id, 0.0) - now
+                    ),
+                }
+            )
+        return rows
+
+    def set_order(self, order: Sequence[tuple[str, bool]]) -> None:
+        """Atur urutan prioritas dan status aktif saat berjalan (tanpa restart).
+
+        `order` = [(model_id, enabled), ...]. Id yang tidak dikenal diabaikan; model yang
+        ada di router tetapi tidak disebut tetap dipakai, di urutan paling akhir (mis. model
+        baru yang ditambahkan di kode setelah urutan tersimpan). Cooldown dipertahankan.
+        """
+        by_id = {p.model_id: p for p in self._providers}
+        ordered: list[LLMProvider] = []
+        seen: set[str] = set()
+        for model_id, _ in order:
+            if model_id in by_id and model_id not in seen:
+                ordered.append(by_id[model_id])
+                seen.add(model_id)
+        ordered.extend(p for p in self._providers if p.model_id not in seen)
+        # Objek list baru: panggilan yang sedang berjalan tetap memakai urutan lamanya.
+        self._providers = ordered
+        self._disabled = {mid for mid, enabled in order if not enabled and mid in by_id}
 
     def _cooldown_remaining(self, model_id: str) -> float:
         return max(0.0, self._cooldown_until.get(model_id, 0.0) - self._clock())
@@ -109,7 +137,7 @@ class LLMRouter:
         attempts: list[Attempt] = []
         tried = 0
         for provider in self._providers:
-            if self._skip(provider.model_id, attempts):
+            if provider.model_id in self._disabled or self._skip(provider.model_id, attempts):
                 continue
             try:
                 result = await provider.complete(messages)
@@ -129,7 +157,7 @@ class LLMRouter:
         attempts: list[Attempt] = []
         tried = 0
         for provider in self._providers:
-            if self._skip(provider.model_id, attempts):
+            if provider.model_id in self._disabled or self._skip(provider.model_id, attempts):
                 continue
             started = False
             try:

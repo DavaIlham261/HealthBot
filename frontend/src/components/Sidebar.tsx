@@ -4,6 +4,7 @@ import type { Limits, Session } from "../types";
 import { formatResetTime } from "../utils";
 
 interface Props {
+  title: string;
   open: boolean; // hanya berpengaruh di layar kecil
   sessions: Session[];
   activeId: string | null;
@@ -13,7 +14,8 @@ interface Props {
   onNewChat: () => void;
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
-  onClearAll: () => void;
+  /** Tidak diisi di halaman pemilik: tombol "hapus semua data" tidak ditampilkan. */
+  onClearAll?: () => void;
 }
 
 /** Logo kecil: kotak teal dengan tanda tambah. */
@@ -33,8 +35,10 @@ export default function Sidebar(props: Props) {
     if (window.confirm(`Hapus percakapan "${s.title ?? "Percakapan baru"}"?`)) props.onDelete(s.id);
   };
   const confirmClearAll = () => {
-    if (window.confirm("Hapus semua percakapan dan data kunjunganmu dari server? Tindakan ini tidak bisa dibatalkan.")) {
-      props.onClearAll();
+    if (
+      window.confirm("Hapus semua percakapan dan data kunjunganmu dari server? Tindakan ini tidak bisa dibatalkan.")
+    ) {
+      props.onClearAll?.();
     }
   };
 
@@ -47,7 +51,7 @@ export default function Sidebar(props: Props) {
       <aside className="sidebar" data-open={props.open} aria-label="Percakapan">
         <div className="brand">
           <Mark />
-          <span>HealthBot</span>
+          <span>{props.title}</span>
         </div>
 
         <button className="btn-primary" onClick={props.onNewChat} disabled={busy}>
@@ -103,9 +107,11 @@ export default function Sidebar(props: Props) {
               <p className="small muted">Kuota diatur ulang pukul {formatResetTime(limits.resets_at)}</p>
             </div>
           )}
-          <button className="link-btn" onClick={confirmClearAll} disabled={busy}>
-            Hapus semua data saya
-          </button>
+          {props.onClearAll && (
+            <button className="link-btn" onClick={confirmClearAll} disabled={busy}>
+              Hapus semua data saya
+            </button>
+          )}
         </div>
       </aside>
     </>

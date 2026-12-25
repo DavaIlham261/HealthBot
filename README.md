@@ -1,7 +1,7 @@
 # HealthBot
 
 Chatbot RAG kesehatan (artikel Alodokter). Refactor dari versi Streamlit monolit
-menjadi backend FastAPI + PostgreSQL/pgvector. Frontend React menyusul.
+menjadi backend FastAPI + PostgreSQL/pgvector dengan frontend React (Vite + TypeScript).
 
 ## Status
 
@@ -15,8 +15,8 @@ menjadi backend FastAPI + PostgreSQL/pgvector. Frontend React menyusul.
 | API chat pengunjung anonim (cookie, sesi, kuota harian, rate limit, SSE) | selesai, teruji (LLM dan embedder asli belum di sandbox) |
 | Pencarian hibrida: vektor + kata kunci (migrasi 0005, RRF) | selesai, teruji sintetis; belum diukur pada data asli |
 | Dockerfile backend + Compose (postgres, backend, cloudflared opsional) | ditulis; Compose divalidasi `docker compose config`; BUILD belum teruji (tak ada daemon Docker di sandbox) |
-| Frontend React, mode pemilik (Cloudflare Access), pengaturan dari UI | berikutnya |
-| Frontend React | setelah API |
+| Frontend React + Vite + TypeScript (chat streaming, sesi, kuota) + nginx di Compose | selesai; typecheck, build, dan uji browser (Playwright, backend asli + pipeline palsu) lulus; BUILD Docker belum teruji |
+| Mode pemilik (Cloudflare Access), pengaturan dari UI | berikutnya |
 
 ## Menjalankan (dev)
 
@@ -101,15 +101,16 @@ konfigurasi tambahan. `stream_usage=False` pada `ModelSpec` bisa mematikannya se
 ```bash
 cp .env.example .env            # isi password, API key; JANGAN commit
 docker compose up -d postgres   # data tetap di POSTGRES_DATA_DIR (ext4)
-docker compose build backend    # pertama kali lama: PyTorch CPU + sentence-transformers
+docker compose build backend frontend  # backend pertama kali lama: PyTorch CPU + sentence-transformers
 
 # Migrasi dari dalam container (DATABASE_URL otomatis menunjuk ke service `postgres`):
 docker compose run --rm backend alembic upgrade head
 
-docker compose up -d backend
+docker compose up -d backend frontend
 docker compose logs -f backend  # tunggu `chat.ready` (start pertama mengunduh model ~1 GB
                                 # ke volume hf_cache; start berikutnya cepat)
 curl localhost:8000/health/ready
+# Halaman web: http://localhost:8080 (nginx; meneruskan /api ke backend)
 ```
 
 Hentikan dulu `uvicorn` yang kamu jalankan manual dari venv (port 8000 yang sama).
@@ -126,15 +127,46 @@ boleh meneruskan lalu lintas). Setelah `chat.ready` muncul, set `HF_HUB_OFFLINE=
 
 ### Akses publik lewat Cloudflare Tunnel
 
-1. Cloudflare Zero Trust -> Networks -> Tunnels -> Create a tunnel -> Cloudflared. Salin token.
-2. `cp .env.tunnel.example .env.tunnel` dan isi `TUNNEL_TOKEN` (berkas terpisah agar token tidak
-   terbaca container backend).
-3. Di dashboard tunnel tambahkan Public hostname (mis. `healthbot.domainmu.com`) dengan service
-   `HTTP` ke `backend:8000`.
-4. Di `.env`: `APP_ENV=prod` (mematikan /docs), `LOG_JSON=true`, `COOKIE_SECURE=true`,
-   `TRUST_PROXY_HEADERS=true` (aman karena backend hanya terjangkau lewat cloudflared).
-   Pertimbangkan `GLOBAL_DAILY_LIMIT` yang konservatif: endpoint chat terbuka untuk siapa pun.
-5. `docker compose up -d backend` (muat env baru), lalu `docker compose --profile tunnel up -d`.
+Yang diarahkan ke tunnel adalah **frontend** (nginx, port 8080), bukan backend langsung:
+nginx melayani halaman web dan meneruskan `/api` ke backend, jadi browser hanya bicara ke satu
+alamat (satu origin, cookie bekerja tanpa CORS).
+
+- **Cloudflared di host** (cara yang dipakai di endk-server): di dashboard Cloudflare Zero Trust
+  -> Networks -> Tunnels -> tunnel-mu -> Public Hostname, arahkan `healthbot.domainmu.com` ke
+  `HTTP` `localhost:8080`. Bila tunnel pernah diatur lewat dashboard, bagian `ingress:` di
+  `config.yml` lokal DIABAIKAN; ubah aturannya di dashboard.
+- **Cloudflared di Compose** (opsional): `cp .env.tunnel.example .env.tunnel`, isi `TUNNEL_TOKEN`
+  (berkas terpisah agar token tidak terbaca container backend), tambahkan Public hostname dengan
+  service `HTTP` ke `frontend:80`, lalu `docker compose --profile tunnel up -d`.
+
+Sebelum membagikan URL, di `.env`: `APP_ENV=prod` (mematikan /docs), `LOG_JSON=true`,
+`COOKIE_SECURE=true`, `TRUST_PROXY_HEADERS=true` (aman karena backend dan frontend hanya
+terjangkau lewat loopback/cloudflared), dan `GLOBAL_DAILY_LIMIT` yang konservatif: endpoint chat
+terbuka untuk siapa pun. Lalu `docker compose up -d backend`.
+
+## Frontend
+
+React 18 + Vite + TypeScript, ditulis sederhana dan penuh komentar. Isi `frontend/src/`:
+
+| Berkas | Fungsi |
+|---|---|
+| `api.ts` | semua panggilan ke backend, termasuk pembaca SSE untuk jawaban streaming |
+| `useChat.ts` | seluruh state dan aksi (kirim, pilih/hapus sesi, kuota) di satu tempat |
+| `components/` | `Sidebar`, `ChatView`, `Message`, `Composer` |
+| `styles.css` | token warna/ukuran di atas, mode gelap otomatis, tata letak responsif |
+
+Dev (backend harus jalan di :8000; Vite meneruskan `/api` ke sana):
+
+```bash
+cd frontend
+npm install
+npm run dev        # http://localhost:5173
+npm run typecheck  # periksa tipe TypeScript
+npm run build      # hasil di frontend/dist
+```
+
+Huruf (Instrument Sans, Source Serif 4) dikemas lewat npm; halaman tidak memuat apa pun dari
+luar, sehingga CSP di `frontend/nginx.conf` bisa ketat.
 
 Mode pemilik (Cloudflare Access, login email) belum dibangun: sampai itu ada, hanya jalur
 pengunjung anonim yang terbuka, dengan kuota dan rate limit.

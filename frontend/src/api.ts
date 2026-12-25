@@ -1,5 +1,11 @@
 // Semua komunikasi dengan backend ada di file ini.
 // Komponen React tidak memanggil fetch() sendiri; mereka memakai fungsi-fungsi di sini.
+//
+// Ada dua "jalur" chat dengan bentuk yang sama:
+//   - pengunjung: /api/...        (anonim, ada kuota)
+//   - pemilik:    /api/owner/...  (dijaga Cloudflare Access, tanpa kuota)
+// createChatApi() membuat kumpulan fungsi untuk salah satunya, sehingga seluruh layar chat
+// bisa dipakai ulang tanpa menyalin kode.
 
 import type { DonePayload, Limits, MessageOut, Session } from "./types";
 
@@ -21,6 +27,8 @@ export class ApiError extends Error {
   }
 }
 
+const NETWORK_MESSAGE = "Tidak dapat terhubung ke server. Periksa koneksi internetmu.";
+
 /** Mengubah respons HTTP yang gagal menjadi ApiError. */
 async function toApiError(res: Response): Promise<ApiError> {
   const retry = Number(res.headers.get("Retry-After"));
@@ -29,6 +37,11 @@ async function toApiError(res: Response): Promise<ApiError> {
     const body = await res.json();
     if (body?.error?.message) {
       return new ApiError(body.error.code ?? "error", body.error.message, res.status, retryAfter);
+    }
+    // Kesalahan validasi FastAPI (422) berbentuk { detail: [...] }.
+    if (res.status === 422) {
+      const first = Array.isArray(body?.detail) ? body.detail[0]?.msg : null;
+      return new ApiError("invalid", first ? `Isian tidak valid: ${first}` : "Isian tidak valid.", 422);
     }
   } catch {
     // Isinya bukan JSON (misalnya halaman error dari proxy). Pakai pesan umum di bawah.
@@ -40,24 +53,44 @@ async function toApiError(res: Response): Promise<ApiError> {
   return new ApiError("http_" + res.status, message, res.status, retryAfter);
 }
 
-/** fetch biasa yang mengembalikan JSON, atau melempar ApiError bila gagal. */
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+/**
+ * fetch yang mengembalikan JSON, atau melempar ApiError bila gagal.
+ * `networkMessage` bisa diganti, misalnya di halaman pemilik: sesi login Cloudflare yang
+ * habis juga tampak sebagai kegagalan jaringan (pengalihan lintas-asal diblokir browser).
+ */
+export async function request<T>(
+  path: string,
+  init?: RequestInit,
+  networkMessage: string = NETWORK_MESSAGE,
+): Promise<T> {
   let res: Response;
   try {
     res = await fetch(path, { credentials: "same-origin", ...init });
   } catch {
-    throw new ApiError("network", "Tidak dapat terhubung ke server. Periksa koneksi internetmu.", 0);
+    throw new ApiError("network", networkMessage, 0);
   }
   if (!res.ok) throw await toApiError(res);
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
-export const getLimits = () => request<Limits>("/api/limits");
-export const listSessions = () => request<Session[]>("/api/sessions");
-export const getMessages = (id: string) => request<MessageOut[]>(`/api/sessions/${id}/messages`);
-export const deleteSession = (id: string) => request<void>(`/api/sessions/${id}`, { method: "DELETE" });
-export const deleteMe = () => request<void>("/api/me", { method: "DELETE" });
+/** Mengirim body JSON dengan metode POST/PUT/DELETE dan membaca balasannya. */
+export function sendJson<T>(
+  method: "POST" | "PUT" | "DELETE",
+  path: string,
+  body?: unknown,
+  networkMessage?: string,
+): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    },
+    networkMessage,
+  );
+}
 
 // ── Streaming ────────────────────────────────────────────────────────────────
 //
@@ -78,20 +111,22 @@ export interface StreamHandlers {
   onError: (code: string, message: string) => void;
 }
 
-export async function streamChat(
+async function streamChat(
+  url: string,
+  networkMessage: string,
   body: { session_id: string | null; message: string },
   on: StreamHandlers,
 ): Promise<void> {
   let res: Response;
   try {
-    res = await fetch("/api/chat/stream", {
+    res = await fetch(url, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
   } catch {
-    throw new ApiError("network", "Tidak dapat terhubung ke server. Periksa koneksi internetmu.", 0);
+    throw new ApiError("network", networkMessage, 0);
   }
   // Penolakan (kuota habis, terlalu cepat, dll.) datang sebagai HTTP 4xx biasa,
   // sebelum stream dibuka.
@@ -146,3 +181,39 @@ export async function streamChat(
     throw new ApiError("stream_interrupted", "Koneksi terputus sebelum jawaban selesai.", 0);
   }
 }
+
+// ── Kumpulan fungsi chat ─────────────────────────────────────────────────────
+
+export interface ChatApi {
+  listSessions(): Promise<Session[]>;
+  getMessages(id: string): Promise<MessageOut[]>;
+  deleteSession(id: string): Promise<void>;
+  streamChat(body: { session_id: string | null; message: string }, on: StreamHandlers): Promise<void>;
+  /** Hanya ada di jalur pengunjung: pemilik tidak punya kuota. */
+  getLimits?: () => Promise<Limits>;
+  /** Hanya ada di jalur pengunjung. */
+  deleteMe?: () => Promise<void>;
+}
+
+function createChatApi(base: string, networkMessage: string): ChatApi {
+  return {
+    listSessions: () => request<Session[]>(`${base}/sessions`, undefined, networkMessage),
+    getMessages: (id) => request<MessageOut[]>(`${base}/sessions/${id}/messages`, undefined, networkMessage),
+    deleteSession: (id) => request<void>(`${base}/sessions/${id}`, { method: "DELETE" }, networkMessage),
+    streamChat: (body, on) => streamChat(`${base}/chat/stream`, networkMessage, body, on),
+  };
+}
+
+/** Jalur pengunjung anonim. */
+export const visitorApi: ChatApi = {
+  ...createChatApi("/api", NETWORK_MESSAGE),
+  getLimits: () => request<Limits>("/api/limits"),
+  deleteMe: () => request<void>("/api/me", { method: "DELETE" }),
+};
+
+/** Pesan untuk halaman pemilik bila permintaan gagal terhubung. */
+export const OWNER_NETWORK_MESSAGE =
+  "Tidak dapat terhubung ke server. Bila sesi login habis, muat ulang halaman ini untuk masuk lagi.";
+
+/** Jalur pemilik (sesi atas nama email, tanpa kuota). */
+export const ownerChatApi: ChatApi = createChatApi("/api/owner", OWNER_NETWORK_MESSAGE);

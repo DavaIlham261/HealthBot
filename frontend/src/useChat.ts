@@ -3,12 +3,12 @@
 // useChat() lalu menampilkan hasilnya; semua logikanya terkumpul di satu tempat ini.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import * as api from "./api";
+import { ApiError, type ChatApi } from "./api";
 import type { ChatMessage, Limits, MessageOut, Session } from "./types";
 
 /** Mengambil pesan yang layak ditampilkan dari error apa pun. */
 function messageOf(e: unknown): string {
-  return e instanceof api.ApiError ? e.message : "Terjadi kesalahan yang tidak terduga.";
+  return e instanceof ApiError ? e.message : "Terjadi kesalahan yang tidak terduga.";
 }
 
 /** Mengubah pesan dari database menjadi bentuk yang dipakai layar. */
@@ -21,7 +21,11 @@ function toChatMessage(m: MessageOut): ChatMessage {
   };
 }
 
-export function useChat() {
+/**
+ * `api` menentukan jalur yang dipakai: visitorApi (pengunjung, ada kuota) atau
+ * ownerChatApi (pemilik, tanpa kuota). Isi layarnya sama.
+ */
+export function useChat(api: ChatApi) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -42,15 +46,16 @@ export function useChat() {
     } catch {
       // Daftar samping boleh gagal diam-diam; chat tetap bisa dipakai.
     }
-  }, []);
+  }, [api]);
 
   const refreshLimits = useCallback(async () => {
+    if (!api.getLimits) return; // pemilik tidak punya kuota
     try {
       setLimits(await api.getLimits());
     } catch {
       // Sama: indikator kuota tidak kritis.
     }
-  }, []);
+  }, [api]);
 
   // Dijalankan sekali saat halaman dibuka.
   useEffect(() => {
@@ -78,7 +83,7 @@ export function useChat() {
     } catch (e) {
       if (token === loadToken.current) setError(messageOf(e));
     }
-  }, []);
+  }, [api]);
 
   const removeSession = useCallback(
     async (id: string) => {
@@ -90,10 +95,11 @@ export function useChat() {
         setError(messageOf(e));
       }
     },
-    [newChat],
+    [api, newChat],
   );
 
   const clearAllData = useCallback(async () => {
+    if (!api.deleteMe) return;
     try {
       await api.deleteMe();
       newChat();
@@ -102,7 +108,7 @@ export function useChat() {
     } catch (e) {
       setError(messageOf(e));
     }
-  }, [newChat, refreshLimits]);
+  }, [api, newChat, refreshLimits]);
 
   /**
    * Mengirim pertanyaan. Mengembalikan true bila pertanyaan diterima server,
@@ -140,9 +146,12 @@ export function useChat() {
             onDelta: (t) => patch(draftId, (m) => ({ ...m, content: m.content + t })),
             onDone: (d) => {
               patch(draftId, (m) => ({ ...m, id: d.message_id, sources: d.sources, pending: false }));
-              setLimits((prev) =>
-                prev ? { ...prev, remaining: d.remaining, used: prev.daily_limit - d.remaining } : prev,
-              );
+              const left = d.remaining; // null = pemilik, tidak ada kuota
+              if (left !== null) {
+                setLimits((prev) =>
+                  prev ? { ...prev, remaining: left, used: prev.daily_limit - left } : prev,
+                );
+              }
             },
             onError: (_code, message) => {
               streamError = message;
@@ -150,7 +159,7 @@ export function useChat() {
           },
         );
       } catch (e) {
-        if (e instanceof api.ApiError && e.status > 0) {
+        if (e instanceof ApiError && e.status > 0) {
           // Ditolak sebelum jawaban dimulai: batalkan tampilan sementara tadi.
           setMessages((list) => list.filter((m) => m.id !== userId && m.id !== draftId));
           setError(e.message);
@@ -171,7 +180,7 @@ export function useChat() {
       void refreshSessions(); // judul percakapan baru muncul di daftar
       return true;
     },
-    [refreshLimits, refreshSessions],
+    [api, refreshLimits, refreshSessions],
   );
 
   return {
@@ -186,6 +195,10 @@ export function useChat() {
     selectSession,
     removeSession,
     clearAllData,
+    /** true bila jalur ini punya fitur "hapus semua data saya" (hanya pengunjung). */
+    canClearAll: api.deleteMe !== undefined,
     send,
   };
 }
+
+export type Chat = ReturnType<typeof useChat>;

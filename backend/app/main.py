@@ -15,6 +15,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.core.ratelimit import SlidingWindowLimiter
 from app.db.session import get_engine
+from app.owner.api import router as owner_router
 
 settings = get_settings()
 configure_logging(settings.log_level, settings.log_json)
@@ -39,6 +40,7 @@ app = FastAPI(
 )
 app.state.visitor_create_limiter = SlidingWindowLimiter(settings.new_visitors_per_hour_per_ip, 3600)
 app.include_router(chat_router)
+app.include_router(owner_router)
 
 
 @app.exception_handler(ChatError)

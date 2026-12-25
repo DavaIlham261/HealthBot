@@ -1,8 +1,9 @@
-"""Alur satu giliran chat untuk pengunjung anonim.
+"""Alur satu giliran chat untuk pengunjung anonim atau pemilik.
 
 prepare()  -> rate limit, sesi (milik pengunjung ini), kuota, riwayat.   [sebelum respons dimulai]
 answer() / stream_events() -> jalankan RAG, simpan hasil.
 Kegagalan penyedia LLM mengembalikan jatah kuota dan membuang sesi baru yang masih kosong.
+Pemilik (Principal.owner) tidak terkena kuota harian maupun batas jumlah sesi.
 
 Operasi database bersifat sinkron dan dijalankan di thread (asyncio.to_thread); tiap operasi
 memakai session-nya sendiri, jadi aman dipakai dari generator streaming.
@@ -22,11 +23,14 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.chat import quota
 from app.chat.errors import ChatError
+from app.chat.limits import DemoLimits, LimitsHolder
+from app.chat.principal import Principal
 from app.chat.schemas import AnswerOut
 from app.core.config import Settings
 from app.core.ratelimit import SlidingWindowLimiter
 from app.db.models import ChatMessage, ChatSession, LLMTrace, PromptVersion
 from app.llm.errors import LLMError
+from app.llm.router import LLMRouter
 from app.llm.types import Delta, Message
 from app.rag.pipeline import RAGPipeline
 from app.rag.types import RAGAnswer, RAGDone
@@ -41,11 +45,11 @@ TITLE_MAX = 60
 class Turn:
     session_id: uuid.UUID
     is_new_session: bool
-    visitor_id: uuid.UUID
+    principal: Principal
     message: str
     history: list[Message]
     system_prompt: str | None
-    quota: quota.QuotaStatus
+    quota: quota.QuotaStatus | None  # None = pemilik (tanpa kuota)
     request_id: str | None
 
 
@@ -76,17 +80,24 @@ class ChatService:
         pipeline: RAGPipeline,
         session_factory: sessionmaker[Session],
         settings: Settings,
+        limits: LimitsHolder | None = None,
+        router: LLMRouter | None = None,
     ) -> None:
         self._pipeline = pipeline
+        # Router LLM (untuk halaman pemilik: urutan model dan status cooldown).
+        self.router = router
         self._sf = session_factory
         self._settings = settings
-        self._limiter = SlidingWindowLimiter(settings.messages_per_minute, 60)
+        # Batas demo yang bisa diubah saat berjalan (halaman pemilik); awalnya dari environment.
+        self.limits = limits or LimitsHolder(DemoLimits.from_settings(settings))
+        self._limiter = SlidingWindowLimiter(self.limits.get().messages_per_minute, 60)
 
     # ── persiapan ─────────────────────────────────────────────────────────────
     async def prepare(
-        self, visitor_id: uuid.UUID, session_id: uuid.UUID | None, message: str
+        self, principal: Principal, session_id: uuid.UUID | None, message: str
     ) -> Turn:
-        wait = self._limiter.check(str(visitor_id))
+        self._limiter.set_limit(self.limits.get().messages_per_minute)
+        wait = self._limiter.check(principal.key)
         if wait is not None:
             raise ChatError(
                 "rate_limited",
@@ -96,52 +107,56 @@ class ChatService:
             )
         request_id = structlog.contextvars.get_contextvars().get("request_id")
         return await asyncio.to_thread(
-            self._prepare_sync, visitor_id, session_id, message, request_id
+            self._prepare_sync, principal, session_id, message, request_id
         )
 
     def _prepare_sync(
         self,
-        visitor_id: uuid.UUID,
+        principal: Principal,
         session_id: uuid.UUID | None,
         message: str,
         request_id: str | None,
     ) -> Turn:
         s = self._settings
+        limits = self.limits.get()
         with self._sf() as db:
             is_new = session_id is None
             if session_id is None:
-                count = db.scalar(
-                    select(func.count())
-                    .select_from(ChatSession)
-                    .where(ChatSession.visitor_id == visitor_id)
-                )
-                if (count or 0) >= s.max_sessions_per_visitor:
-                    raise ChatError(
-                        "session_limit",
-                        "Jumlah percakapan sudah mencapai batas. Hapus yang lama dulu.",
-                        status=409,
+                if not principal.is_owner:
+                    count = db.scalar(
+                        select(func.count()).select_from(ChatSession).where(principal.owns())
                     )
-                chat = ChatSession(visitor_id=visitor_id)
+                    if (count or 0) >= limits.max_sessions_per_visitor:
+                        raise ChatError(
+                            "session_limit",
+                            "Jumlah percakapan sudah mencapai batas. Hapus yang lama dulu.",
+                            status=409,
+                        )
+                chat = ChatSession(
+                    visitor_id=principal.visitor_id, owner_email=principal.owner_email
+                )
                 db.add(chat)
                 db.flush()
             else:
                 # Filter pemilik di query yang sama: sesi orang lain = "tidak ada".
                 chat = db.scalar(
-                    select(ChatSession).where(
-                        ChatSession.id == session_id, ChatSession.visitor_id == visitor_id
-                    )
+                    select(ChatSession).where(ChatSession.id == session_id, principal.owns())
                 )
                 if chat is None:
                     raise ChatError("session_not_found", "Percakapan tidak ditemukan.", status=404)
 
+            status: quota.QuotaStatus | None = None
             try:
-                status = quota.consume(
-                    db,
-                    visitor_id,
-                    visitor_limit=s.visitor_daily_limit,
-                    global_limit=s.global_daily_limit,
-                    tz=s.quota_timezone,
-                )
+                if principal.visitor_id is not None:
+                    status = quota.consume(
+                        db,
+                        principal.visitor_id,
+                        visitor_limit=limits.visitor_daily_limit,
+                        global_limit=limits.global_daily_limit,
+                        tz=s.quota_timezone,
+                    )  # consume() sudah commit (termasuk sesi baru)
+                else:
+                    db.commit()  # pemilik: tanpa kuota, tetapi sesi baru tetap harus tersimpan
             except quota.QuotaExceeded as exc:
                 if exc.scope == "global":
                     raise ChatError(
@@ -175,7 +190,7 @@ class ChatService:
             return Turn(
                 session_id=chat.id,
                 is_new_session=is_new,
-                visitor_id=visitor_id,
+                principal=principal,
                 message=message,
                 history=history,
                 system_prompt=prompt,
@@ -197,7 +212,7 @@ class ChatService:
     async def stream_events(self, turn: Turn) -> AsyncIterator[str]:
         # Konteks log tidak selalu terbawa ke generator streaming; ikat ulang.
         structlog.contextvars.bind_contextvars(
-            request_id=turn.request_id, visitor=str(turn.visitor_id)[:8]
+            request_id=turn.request_id, visitor=turn.principal.log_id
         )
         yield sse("session", {"session_id": str(turn.session_id)})
         result: RAGAnswer | None = None
@@ -230,7 +245,7 @@ class ChatService:
             "sources": saved.answer.sources,
             "model_id": saved.answer.model_id,
             "grounded": saved.answer.grounded,
-            "remaining": turn.quota.remaining,
+            "remaining": turn.quota.remaining if turn.quota else None,
         }
 
     @staticmethod
@@ -301,7 +316,8 @@ class ChatService:
     def _fail_sync(self, turn: Turn, exc: Exception) -> None:
         try:
             with self._sf() as db:
-                quota.refund(db, turn.visitor_id, turn.quota.day)
+                if turn.quota is not None and turn.principal.visitor_id is not None:
+                    quota.refund(db, turn.principal.visitor_id, turn.quota.day)
                 db.add(
                     LLMTrace(
                         request_id=turn.request_id,

@@ -44,7 +44,7 @@ class AnswerOut(BaseModel):
 class ChatResponse(BaseModel):
     session_id: uuid.UUID
     answer: AnswerOut
-    remaining: int
+    remaining: int | None  # None = pemilik (tanpa kuota)
 
 
 class LimitsOut(BaseModel):

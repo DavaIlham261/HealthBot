@@ -21,6 +21,10 @@ class SlidingWindowLimiter:
         self._lock = threading.Lock()
         self._calls = 0
 
+    def set_limit(self, limit: int) -> None:
+        """Ubah batas saat berjalan (pengaturan dari UI); hitungan yang ada dipertahankan."""
+        self._limit = limit
+
     def check(self, key: str) -> float | None:
         """Catat satu kejadian untuk `key`.
 

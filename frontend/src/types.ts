@@ -46,5 +46,79 @@ export interface DonePayload {
   sources: string[];
   model_id: string | null;
   grounded: boolean;
-  remaining: number;
+  /** Sisa kuota; null untuk pemilik (tanpa kuota). */
+  remaining: number | null;
+}
+
+// ── Mode pemilik ─────────────────────────────────────────────────────────────
+
+/** Batas pemakaian demo untuk pengunjung anonim. */
+export interface DemoLimits {
+  visitor_daily_limit: number;
+  global_daily_limit: number;
+  messages_per_minute: number;
+  new_visitors_per_hour_per_ip: number;
+  max_sessions_per_visitor: number;
+}
+
+export interface ModelStatus {
+  model_id: string;
+  provider: string | null;
+  model: string | null;
+  enabled: boolean;
+  /** Sisa detik "dihukum" setelah gagal (rate limit, error). 0 = siap dipakai. */
+  cooldown_remaining_s: number;
+}
+
+export interface TraceSummary {
+  hours: number;
+  answered: number;
+  errors: number;
+  fallbacks: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  avg_latency_ms: number | null;
+  by_model: {
+    model_id: string;
+    count: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    avg_latency_ms: number;
+  }[];
+}
+
+export interface Overview {
+  service_ready: boolean;
+  limits: DemoLimits;
+  limits_defaults: DemoLimits;
+  usage_today: { messages: number; active_visitors: number };
+  models: ModelStatus[];
+  prompt: { active_id: number | null; versions: number };
+  traces: TraceSummary;
+}
+
+export interface PromptVersion {
+  id: number;
+  content: string;
+  is_active: boolean;
+  created_at: string;
+  created_by: string | null;
+}
+
+export interface PromptsResponse {
+  /** Prompt bawaan di kode; dipakai bila tidak ada versi yang aktif. */
+  default: string;
+  versions: PromptVersion[];
+}
+
+export interface Trace {
+  id: number;
+  request_id: string | null;
+  model_id: string | null;
+  fallback_depth: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  timings_ms: Record<string, number>;
+  error: string | null;
+  created_at: string;
 }

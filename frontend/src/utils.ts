@@ -40,3 +40,28 @@ export function formatResetTime(iso: string): string {
     " WIB"
   );
 }
+
+/** Tanggal dan jam singkat dalam WIB, mis. "24 Des 2026, 08.10". */
+export function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("id-ID", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "Asia/Jakarta",
+  });
+}
+
+/** Angka dengan pemisah ribuan gaya Indonesia, mis. 12.345. */
+export function formatNumber(n: number | null | undefined): string {
+  return n === null || n === undefined ? "-" : n.toLocaleString("id-ID");
+}
+
+/** Milidetik jadi teks ringkas: 850 -> "850 md", 5200 -> "5,2 dtk". */
+export function formatMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return "-";
+  return ms < 1000 ? `${ms} md` : `${(ms / 1000).toLocaleString("id-ID", { maximumFractionDigits: 1 })} dtk`;
+}

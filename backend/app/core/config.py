@@ -48,6 +48,21 @@ class Settings(BaseSettings):
     max_sessions_per_visitor: int = 20
     history_messages: int = 6  # pesan terakhir yang dikirim ke penulis ulang pertanyaan
 
+    # ── mode pemilik (Cloudflare Access) ──────────────────────────────────────
+    # Jalur /api/owner/* hanya menerima request yang membawa JWT dari Cloudflare Access
+    # (header Cf-Access-Jwt-Assertion) DAN emailnya ada di OWNER_EMAILS. Bila salah satu
+    # pengaturan di bawah kosong, mode pemilik nonaktif (semua jalurnya membalas 404).
+    owner_emails: str = ""  # dipisah koma, mis. "kamu@gmail.com,lain@mail.com"
+    cf_access_team_domain: str = ""  # mis. "namatim.cloudflareaccess.com"
+    cf_access_aud: str = ""  # "Application Audience (AUD) Tag" dari aplikasi Access
+    # HANYA untuk pengembangan lokal (tanpa Cloudflare): dianggap login sebagai email ini.
+    # Diabaikan sepenuhnya bila APP_ENV=prod.
+    owner_dev_email: str = ""
+
+    @property
+    def owner_email_set(self) -> frozenset[str]:
+        return frozenset(e.strip().lower() for e in self.owner_emails.split(",") if e.strip())
+
 
 @lru_cache
 def get_settings() -> Settings:
