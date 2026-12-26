@@ -46,21 +46,51 @@ services:
       retries: 5
 
   backend:
-    build: ./backend
-    image: healthbot-backend:local
+    # Image dibangun CI dan ditarik dari registry (lihat docs/deploy.md). Untuk pengembangan
+    # lokal, docker-compose.override.yml (otomatis terbaca) menambahkan `build:`.
+    image: ${BACKEND_IMAGE:-healthbot-backend:local}
+    pull_policy: ${PULL_POLICY:-missing}
     container_name: healthbot-backend
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
-    env_file: .env
+    # Sengaja BUKAN `env_file: .env`: Portainer memberi variabel stack lewat interpolasi, bukan
+    # berkas .env. Nama tanpa nilai = diteruskan dari environment Compose HANYA bila terdefinisi
+    # (yang tak terdefinisi tidak dikirim, jadi default aplikasi berlaku). Setting baru di
+    # app/core/config.py wajib ditambahkan di sini; tests/test_compose_env.py menjaganya.
     environment:
       # Di dalam jaringan Compose database dijangkau lewat nama service, bukan localhost.
-      # Menimpa DATABASE_URL di .env (yang untuk alembic/skrip yang dijalankan dari host).
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-healthbot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-healthbot}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+      APP_ENV:
+      LOG_LEVEL:
+      LOG_JSON:
+      GEMINI_API_KEY:
+      OPENROUTER_API_KEY:
+      GROQ_API_KEY:
+      LLM_TIMEOUT_S:
+      EMBEDDING_MODEL:
+      HYBRID_SEARCH:
+      COOKIE_NAME:
+      COOKIE_SECURE:
+      COOKIE_MAX_AGE_DAYS:
+      TRUST_PROXY_HEADERS:
+      QUOTA_TIMEZONE:
+      VISITOR_DAILY_LIMIT:
+      GLOBAL_DAILY_LIMIT:
+      MESSAGES_PER_MINUTE:
+      NEW_VISITORS_PER_HOUR_PER_IP:
+      MAX_SESSIONS_PER_VISITOR:
+      HISTORY_MESSAGES:
+      OWNER_EMAILS:
+      CF_ACCESS_TEAM_DOMAIN:
+      CF_ACCESS_AUD:
+      OWNER_DEV_EMAIL:
+      FORCE_IPV4:
+      HF_HUB_OFFLINE:
     # DNS eksplisit. Bila resolv.conf host hanya berisi alamat loopback (mis. Pi-hole di host),
-    # Docker membuangnya dan DNS internal container tidak punya upstream: "Temporary failure in
-    # name resolution" (gejala: tidak bisa mengunduh model dari huggingface.co).
+    # Docker membuangnya dan DNS internal container tidak punya upstream.
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -69,8 +99,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - hf_cache:/models
-    # Model embedding + PyTorch butuh sekitar 1-2 GB; batas ini melindungi Postgres dan
-    # service lain di mesin 8 GB bila ada kebocoran memori.
+    # Model embedding + PyTorch butuh sekitar 1-2 GB.
     mem_limit: 3g
     stop_grace_period: 30s
 
@@ -78,8 +107,8 @@ services:
   # Inilah yang diarahkan oleh Cloudflare Tunnel (http://localhost:8080 di tunnel milik host,
   # atau http://frontend:80 bila memakai container cloudflared di bawah).
   frontend:
-    build: ./frontend
-    image: healthbot-frontend:local
+    image: ${FRONTEND_IMAGE:-healthbot-frontend:local}
+    pull_policy: ${PULL_POLICY:-missing}
     container_name: healthbot-frontend
     restart: unless-stopped
     depends_on:
@@ -109,4 +138,7 @@ services:
     profiles: ["tunnel"]
 
 volumes:
+  # Nama eksplisit: proyek Portainer bernama lain tidak membuat volume kosong baru
+  # (model ~1 GB akan diunduh ulang). Cek nama volume yang ada: docker volume ls | grep hf_cache
   hf_cache:
+    name: healthbot_hf_cache

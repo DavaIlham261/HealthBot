@@ -1,0 +1,8 @@
+# Hanya untuk pengembangan lokal: `docker compose up -d --build` membangun image dari sumber.
+# Berkas ini terbaca otomatis oleh `docker compose`. Portainer memakai -f docker-compose.yml
+# secara eksplisit, jadi tidak ikut ke produksi.
+services:
+  backend:
+    build: ./backend
+  frontend:
+    build: ./frontend

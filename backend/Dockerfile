@@ -24,13 +24,17 @@ RUN python -c "import tomllib; p = tomllib.load(open('pyproject.toml','rb'))['pr
 COPY alembic.ini ./
 COPY app ./app
 COPY migrations ./migrations
+COPY docker-entrypoint.sh ./
 
 # Bukan root. /models = cache model HuggingFace (di-mount sebagai volume agar tidak
 # diunduh ulang ~1 GB tiap container dibuat ulang).
 RUN useradd --uid 1000 --create-home appuser \
     && mkdir -p /models \
+    && chmod +x /app/docker-entrypoint.sh \
     && chown -R appuser:appuser /app /models
 USER appuser
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
 EXPOSE 8000
 

@@ -16,7 +16,7 @@ menjadi backend FastAPI + PostgreSQL/pgvector dengan frontend React (Vite + Type
 | Pencarian hibrida: vektor + kata kunci (migrasi 0005, RRF) | selesai, teruji sintetis; belum diukur pada data asli |
 | Dockerfile backend + Compose (postgres, backend, cloudflared opsional) | ditulis; Compose divalidasi `docker compose config`; BUILD belum teruji (tak ada daemon Docker di sandbox) |
 | Frontend React + Vite + TypeScript (chat streaming, sesi, kuota) + nginx di Compose | selesai; typecheck, build, dan uji browser (Playwright, backend asli + pipeline palsu) lulus; BUILD Docker belum teruji |
-| Mode pemilik (Cloudflare Access), pengaturan dari UI | berikutnya |
+| Mode pemilik: login Cloudflare Access (JWT diverifikasi backend), chat tanpa kuota, batas demo, urutan model, versi prompt, ringkasan trace | selesai; 153 tes backend + uji browser lulus; konfigurasi Access di dashboard belum dicoba di server |
 
 ## Menjalankan (dev)
 
@@ -168,8 +168,42 @@ npm run build      # hasil di frontend/dist
 Huruf (Instrument Sans, Source Serif 4) dikemas lewat npm; halaman tidak memuat apa pun dari
 luar, sehingga CSP di `frontend/nginx.conf` bisa ketat.
 
-Mode pemilik (Cloudflare Access, login email) belum dibangun: sampai itu ada, hanya jalur
-pengunjung anonim yang terbuka, dengan kuota dan rate limit.
+## Mode pemilik
+
+Halaman `/owner` (tab: Chat, Ringkasan, Batas demo, Model, Prompt) dan API `/api/owner/*`.
+Pemilik chat tanpa kuota (riwayat tersimpan atas emailmu), dan bisa mengubah dari UI, tanpa restart:
+batas demo, urutan/aktif-nonaktif model, serta versi system prompt (bisa rollback; tanpa versi aktif
+sistem memakai prompt bawaan di kode). API key tetap hanya di environment variable.
+
+**Keamanan, dua lapis.** (1) Cloudflare Access berdiri di depan `/owner` dan `/api/owner`: tanpa
+login email OTP, request tidak pernah sampai ke server. (2) Backend tidak mempercayai itu begitu
+saja: ia memverifikasi JWT di header `Cf-Access-Jwt-Assertion` (tanda tangan RS256 dari kunci publik
+Cloudflare, `iss`, `aud`, `exp`) dan mencocokkan email dengan `OWNER_EMAILS`. Header
+`Cf-Access-Authenticated-User-Email` tidak dipakai. Bila aturan path di dashboard salah, hasilnya
+ditolak (401), bukan terbuka. Bila variabel di bawah kosong, mode pemilik mati (404).
+
+### Menyalakan di server
+
+1. Cloudflare Zero Trust -> Access -> Applications -> Add an application -> Self-hosted.
+   Isi dua tujuan (destination) pada hostname `healthbot.domainmu.com`: path `owner` dan path
+   `api/owner`. (Aturan di path induk berlaku juga untuk turunannya; wildcard di ujung seperti
+   `owner/*` justru TIDAK mencakup `/owner` itu sendiri.)
+2. Tambah policy Allow: Include -> Emails -> emailmu saja. Login method: One-time PIN.
+3. Dari halaman aplikasi itu salin **Application Audience (AUD) Tag**; domain tim ada di
+   Settings -> Custom pages (bentuk `namatim.cloudflareaccess.com`).
+4. Di `.env`: `OWNER_EMAILS`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, lalu
+   `docker compose build backend && docker compose up -d backend` (dependensi baru: PyJWT).
+5. Uji: `curl -I https://healthbot.domainmu.com/api/owner/me` TANPA login harus dialihkan ke
+   halaman login Cloudflare (302) atau ditolak (401), TIDAK PERNAH 200. Lalu buka
+   `https://healthbot.domainmu.com/owner` di browser dan masuk dengan OTP.
+
+Dev lokal tanpa Cloudflare: `OWNER_DEV_EMAIL=kamu@example.com` dengan `APP_ENV=dev`, lalu buka
+`http://localhost:5173/owner`. Diabaikan di prod, dan diabaikan untuk request yang membawa header
+Cloudflare (`cf-ray`).
+
+Catatan: urutan model hanya mencakup model yang API key-nya terisi; menambah model baru tetap
+lewat `backend/app/llm/specs.py`. Batas demo yang diubah dari UI disimpan di tabel `app_settings`
+dan menang atas nilai `.env` sampai kamu menekan "Kembalikan ke nilai .env".
 
 ## Memindahkan data Chroma lama (sekali jalan)
 
@@ -242,3 +276,8 @@ TEST_DATABASE_URL=postgresql+psycopg://healthbot:pw@localhost:5432/healthbot_tes
 
 Folder Chroma di-ignore git. Lihat `data/chroma_manifest.md` untuk mencatat isinya.
 Indeks vektor (HNSW) dibuat di migrasi 0003, sengaja terpisah dari tabelnya: jalankan setelah impor.
+
+## Deploy otomatis (CI/CD)
+
+Push ke `main` di GitHub -> test, build image ke GHCR, Portainer menarik image baru. Panduan lengkap: [docs/deploy.md](docs/deploy.md).
+Pengembangan lokal tetap `docker compose up -d --build` (memakai `docker-compose.override.yml`).
