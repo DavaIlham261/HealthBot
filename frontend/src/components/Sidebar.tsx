@@ -55,7 +55,7 @@ export default function Sidebar(props: Props) {
         </div>
 
         <button className="btn-primary" onClick={props.onNewChat} disabled={busy}>
-          New Chat
+          Percakapan baru
         </button>
 
         <nav className="sessions">
