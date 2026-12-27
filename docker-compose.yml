@@ -51,6 +51,9 @@ services:
     image: ${BACKEND_IMAGE:-healthbot-backend:local}
     pull_policy: ${PULL_POLICY:-missing}
     container_name: healthbot-backend
+    # Opt-in untuk Watchtower (auto-update image dari registry; lihat docs/deploy.md).
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
     restart: unless-stopped
     depends_on:
       postgres:
@@ -110,6 +113,9 @@ services:
     image: ${FRONTEND_IMAGE:-healthbot-frontend:local}
     pull_policy: ${PULL_POLICY:-missing}
     container_name: healthbot-frontend
+    # Opt-in untuk Watchtower (auto-update image dari registry; lihat docs/deploy.md).
+    labels:
+      - com.centurylinklabs.watchtower.enable=true
     restart: unless-stopped
     depends_on:
       - backend

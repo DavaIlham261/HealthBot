@@ -279,5 +279,5 @@ Indeks vektor (HNSW) dibuat di migrasi 0003, sengaja terpisah dari tabelnya: jal
 
 ## Deploy otomatis (CI/CD)
 
-Push ke `main` di GitHub -> test, build image ke GHCR, Portainer menarik image baru. Panduan lengkap: [docs/deploy.md](docs/deploy.md).
+Push ke `main` di GitHub -> test, build image ke GHCR, Watchtower mengganti container dengan image baru. Panduan lengkap: [docs/deploy.md](docs/deploy.md).
 Pengembangan lokal tetap `docker compose up -d --build` (memakai `docker-compose.override.yml`).

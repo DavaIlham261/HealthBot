@@ -1,7 +1,7 @@
 # Deploy otomatis: GitHub Actions + GHCR + Portainer
 
 Alur: `git push` ke `main` di GitHub -> Actions menjalankan test -> membangun image dan mendorongnya
-ke GHCR (`ghcr.io`) -> Portainer memeriksa secara berkala dan menarik image baru. Tidak ada runner
+ke GHCR (`ghcr.io`) -> Watchtower di server memeriksa registry secara berkala dan mengganti container yang imagenya berubah. Tidak ada runner
 yang dipasang di server dan tidak ada port yang dibuka. Image dibangun di CI (bukan di server),
 karena stack Git Portainer dengan `build:` sering tidak membangun ulang.
 
@@ -40,11 +40,9 @@ Jangan commit token.
 Stacks -> Add stack -> **Repository**:
 - URL repo GitHub (kalau privat: aktifkan autentikasi dan pakai token `repo` read-only),
   branch `main`, compose path `docker-compose.yml`, nama `healthbot`.
-- **GitOps updates**: aktifkan, mode *Polling*, interval 5 menit. Aktifkan *Re-pull image* dan
-  *Force redeployment*. Dengan ini tiap interval Portainer menjalankan `compose up` dengan
-  `pull_policy: always`, dan Compose hanya membuat ulang container bila digest image berubah.
-  (Aku belum bisa memverifikasi detail opsi ini di dokumentasi Portainer; kalau setelah push
-  image baru container tidak berganti dalam ~10 menit, cek log stack di Portainer.)
+- **GitOps updates**: biarkan mati. Di Portainer CE, polling/webhook hanya bereaksi pada commit baru
+  di repo, sedangkan image baru muncul di registry (opsi *Re-pull image* hanya ada di Business
+  Edition). Pembaruan image ditangani Watchtower (langkah 4).
 - Environment variables stack:
 
 | Variabel | Isi |
@@ -53,7 +51,7 @@ Stacks -> Add stack -> **Repository**:
 | `POSTGRES_DATA_DIR` | path bind mount Postgres yang SAMA dengan sekarang |
 | `BACKEND_IMAGE` | `ghcr.io/<user>/healthbot-backend:latest` (huruf kecil) |
 | `FRONTEND_IMAGE` | `ghcr.io/<user>/healthbot-frontend:latest` |
-| `PULL_POLICY` | `always` |
+| `PULL_POLICY` | `always` (ikut menarik image saat stack di-redeploy manual) |
 | `APP_ENV` / `COOKIE_SECURE` / `TRUST_PROXY_HEADERS` / `LOG_JSON` | `prod` / `true` / `true` / `true` |
 | `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY` | kunci API |
 | `OWNER_EMAILS`, `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` | seperti di `.env` |
@@ -61,7 +59,37 @@ Stacks -> Add stack -> **Repository**:
 
 Setting lain (lihat `.env.example`) hanya perlu ditambahkan bila ingin menimpa default.
 
-## 4. Pindah dari stack manual
+## 4. Auto-update image: Watchtower
+
+Buat stack terpisah di Portainer (Web editor) bernama `watchtower`:
+
+```yaml
+services:
+  watchtower:
+    image: nickfedor/watchtower:latest   # fork yang dirawat; containrrr/watchtower sudah diarsipkan
+    container_name: watchtower
+    restart: unless-stopped
+    environment:
+      WATCHTOWER_LABEL_ENABLE: "true"    # hanya container berlabel (backend, frontend)
+      WATCHTOWER_POLL_INTERVAL: "300"    # detik
+      WATCHTOWER_CLEANUP: "true"         # hapus image lama
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /root/.docker/config.json:/config.json:ro   # hanya bila image GHCR privat
+```
+
+Bila image privat: di host jalankan `docker login ghcr.io -u <user>` (password token `read:packages`),
+lalu sesuaikan path `config.json` di atas dengan home user yang menjalankan perintah itu.
+Bila image publik, hapus baris `config.json`.
+Socket Docker memberi Watchtower akses setara root; image ini ditarik dari proyek pihak ketiga,
+jadi pin ke versi tertentu setelah berjalan. Aku belum menguji image ini; bila gagal start,
+lihat `docker logs watchtower` (masalah umum: versi API Docker).
+
+Perilaku: Watchtower membuat ulang container dengan konfigurasi yang sama bila digest tag `latest`
+berubah. Perubahan compose/variabel stack tetap lewat Portainer (*Update the stack*). Container
+yang diganti Watchtower tetap tampil di stack `healthbot`.
+
+## 5. Pindah dari stack manual
 
 ```bash
 cd /mnt/datafile/projects/HealthBot
@@ -81,13 +109,13 @@ Lalu deploy stack di Portainer. Data Postgres aman karena memakai bind mount yan
 berjalan otomatis saat backend start (`RUN_MIGRATIONS=false` untuk mematikan). Port 8000/8080
 harus bebas. Tunnel tetap menunjuk ke `localhost:8080`.
 
-## 5. Rollback
+## 6. Rollback
 
-Di Portainer ubah `BACKEND_IMAGE` / `FRONTEND_IMAGE` ke tag `:<sha-commit>` yang lama (lihat
+Hentikan Watchtower dulu (`docker stop watchtower`), kalau tidak ia akan menarik `latest` lagi. Di Portainer ubah `BACKEND_IMAGE` / `FRONTEND_IMAGE` ke tag `:<sha-commit>` yang lama (lihat
 GitHub -> Packages), lalu *Update the stack*. Kembalikan ke `:latest` setelah perbaikan di-push.
 Migrasi database tidak mundur otomatis; buat migrasi yang kompatibel ke belakang.
 
-## 6. Perawatan
+## 7. Perawatan
 
 - Hapus tag lama di GitHub -> Packages (simpan beberapa SHA terakhir). `docker image prune -f`
   berkala di server.
@@ -98,7 +126,8 @@ Migrasi database tidak mundur otomatis; buat migrasi yang kompatibel ke belakang
   mengizinkan *Read and write* (atau biarkan `permissions: packages: write` di workflow bekerja).
 - **Portainer "unauthorized" saat pull**: token `read:packages` salah/kedaluwarsa, atau nama image
   tidak huruf kecil.
-- **Container tidak berganti setelah push**: pastikan `PULL_POLICY=always`, *Re-pull image* dan
-  *Force redeployment* aktif; cek log stack. Alternatif cepat: tombol *Pull and redeploy*.
+- **Container tidak berganti setelah push**: `docker logs watchtower`; pastikan label
+  `com.centurylinklabs.watchtower.enable=true` ada di container (`docker inspect healthbot-backend`)
+  dan kredensial GHCR terbaca. Cara manual: Portainer -> stack -> *Pull and redeploy*.
 - **Backend restart terus**: `docker logs healthbot-backend`; biasanya `POSTGRES_PASSWORD` berbeda dari
   yang dipakai saat data Postgres dibuat.
